@@ -1,32 +1,39 @@
 #include "main.h"
 #include "comm.h"
+#include <SPI.h>
+#include <Preferences.h>
 
-SystemState sysState = BOOT_CONFIG;
-MicroFSM microFsms[NUM_STREAMS];
-SlaveConfig slaveConfig;
-uint8_t activeMask = 0;
-unsigned long watchdogLastMs = 0;
-bool inited = false;
+volatile SystemState sysState = FALLBACK_CYCLE;
+volatile MicroFSM microFsms[NUM_STREAMS];
+volatile SlaveConfig slaveConfig;
+volatile uint8_t activeMask = 0;
+volatile unsigned long watchdogLastMs = 0;
+bool hasSavedConfig = false;
+volatile bool resyncPending = false;
+uint8_t fallbackPhaseIndex = 0;
+unsigned long fallbackPhaseEndMs = 0;
+FallbackSubstate fallbackSubstate = FB_IDLE;
+uint8_t fallbackPhaseMask = 0;
+FallbackEntryMode fallbackEntryMode = FB_ENTRY_NONE;
 
-void shiftOutByte(uint8_t dataPin, uint8_t clockPin, uint8_t val)
-{
-  for (uint8_t i = 0; i < 8; i++)
-  {
-    digitalWrite(dataPin, (val & 0x80) ? HIGH : LOW);
-    digitalWrite(clockPin, HIGH);
-    delayMicroseconds(2);
-    digitalWrite(clockPin, LOW);
-    val <<= 1;
-  }
-}
+static const char *NVS_NS = "sigap_cfg";
 
 void update_shift_registers(uint8_t byte_merah, uint8_t byte_kuning, uint8_t byte_hijau)
 {
-  digitalWrite(TRAFFIC_LATCH_PIN, LOW);
-  shiftOutByte(TRAFFIC_DATA_PIN, TRAFFIC_CLOCK_PIN, byte_merah);
-  shiftOutByte(TRAFFIC_DATA_PIN, TRAFFIC_CLOCK_PIN, byte_kuning);
-  shiftOutByte(TRAFFIC_DATA_PIN, TRAFFIC_CLOCK_PIN, byte_hijau);
-  digitalWrite(TRAFFIC_LATCH_PIN, HIGH);
+  // Map LSB-first (stream 0 = bit 0) to MSB-first (C1 = bit 7, C8 = bit 0)
+  uint8_t red_mapped = 0, yellow_mapped = 0, green_mapped = 0;
+  for (int i = 0; i < NUM_STREAMS; i++) {
+    uint8_t bit = 7 - i;
+    if (byte_merah & (1 << i))   red_mapped   |= (1 << bit);
+    if (byte_kuning & (1 << i))  yellow_mapped |= (1 << bit);
+    if (byte_hijau & (1 << i))   green_mapped  |= (1 << bit);
+  }
+
+  digitalWrite(PIN_LATCH, LOW);
+  SPI.transfer(green_mapped);   // Furthest register (bits 16-23: Green)
+  SPI.transfer(yellow_mapped);  // Middle register   (bits 8-15:  Yellow)
+  SPI.transfer(red_mapped);     // Closest register  (bits 0-7:   Red)
+  digitalWrite(PIN_LATCH, HIGH);
 }
 
 void send_ack(uint8_t cmd)
@@ -40,10 +47,154 @@ void send_ack(uint8_t cmd)
 
 #define WATCHDOG_TIMEOUT_MS 5000UL
 
+static void reset_fallback_scheduler(void)
+{
+  fallbackPhaseIndex = 0;
+  fallbackPhaseEndMs = 0;
+  fallbackSubstate = FB_IDLE;
+  fallbackPhaseMask = 0;
+}
+
+static void start_fallback_phase(uint8_t pairIndex)
+{
+  uint8_t numPairs = slaveConfig.fallbackLen / 2;
+  if (numPairs == 0) {
+    fallbackSubstate = FB_IDLE;
+    for (int i = 0; i < NUM_STREAMS; i++) microFsms[i].state = DISABLED_RED;
+    return;
+  }
+  fallbackPhaseIndex = pairIndex % numPairs;
+  uint8_t mask = slaveConfig.fallbackData[fallbackPhaseIndex * 2];
+  uint8_t durS = slaveConfig.fallbackData[fallbackPhaseIndex * 2 + 1];
+  // Enforce conflict matrix: only non-conflicting streams in mask go GREEN
+  uint8_t greenMask = 0;
+  for (int i = 0; i < NUM_STREAMS; i++) {
+    if (mask & (1 << i)) {
+      if ((slaveConfig.matrix[i] & greenMask) == 0) {
+        greenMask |= (1 << i);
+      }
+    }
+  }
+  fallbackPhaseMask = greenMask;
+  if (durS == 0) {
+    uint8_t next = (fallbackPhaseIndex + 1) % numPairs;
+    start_fallback_phase(next);
+    return;
+  }
+  for (int i = 0; i < NUM_STREAMS; i++) {
+    if (mask & (1 << i)) {
+      microFsms[i].state = GREEN;
+      microFsms[i].timerStart = millis();
+    } else {
+      microFsms[i].state = DISABLED_RED;
+    }
+  }
+  fallbackPhaseEndMs = millis() + (unsigned long)durS * 1000UL;
+  fallbackSubstate = FB_HOLD_GREEN;
+}
+
+static void update_fallback_scheduler(void)
+{
+  uint8_t numPairs = slaveConfig.fallbackLen / 2;
+  if (numPairs == 0 || slaveConfig.fallbackLen < 2) {
+    fallbackSubstate = FB_IDLE;
+    for (int i = 0; i < NUM_STREAMS; i++) microFsms[i].state = DISABLED_RED;
+    return;
+  }
+  if (fallbackSubstate == FB_IDLE) {
+    start_fallback_phase(0);
+    return;
+  }
+  if (fallbackSubstate == FB_HOLD_GREEN) {
+    if ((long)(millis() - fallbackPhaseEndMs) >= 0) {
+      for (int i = 0; i < NUM_STREAMS; i++) {
+        if (fallbackPhaseMask & (1 << i)) {
+          if (microFsms[i].state == GREEN) {
+            microFsms[i].state = CLEARANCE_YELLOW;
+            microFsms[i].timerStart = millis();
+          }
+        } else {
+          microFsms[i].state = DISABLED_RED;
+        }
+      }
+      fallbackSubstate = FB_IN_CLEARANCE;
+    } else {
+      for (int i = 0; i < NUM_STREAMS; i++) {
+        if (fallbackPhaseMask & (1 << i)) {
+          if (microFsms[i].state != GREEN && microFsms[i].state != CLEARANCE_YELLOW && microFsms[i].state != CLEARANCE_RED) {
+            microFsms[i].state = GREEN;
+            microFsms[i].timerStart = millis();
+          }
+        } else {
+          microFsms[i].state = DISABLED_RED;
+        }
+      }
+    }
+    return;
+  }
+  if (fallbackSubstate == FB_IN_CLEARANCE) {
+    bool allMaskedDone = true;
+    for (int i = 0; i < NUM_STREAMS; i++) {
+      if (fallbackPhaseMask & (1 << i)) {
+        if (microFsms[i].state != DISABLED_RED) {
+          allMaskedDone = false;
+          break;
+        }
+      }
+    }
+    if (allMaskedDone) {
+      uint8_t next = (fallbackPhaseIndex + 1) % numPairs;
+      start_fallback_phase(next);
+    }
+    return;
+  }
+}
+
 static void Task_FSM_Hardware(void *pv)
 {
+  static SystemState lastSysState = FALLBACK_CYCLE;
   for (;;)
   {
+    if (sysState == FALLBACK_CYCLE && lastSysState != FALLBACK_CYCLE && fallbackEntryMode != FB_ENTRY_DRAINING_FROM_RUN) {
+      reset_fallback_scheduler();
+    }
+    lastSysState = sysState;
+
+    if (sysState == FALLBACK_CYCLE) {
+      if (fallbackEntryMode == FB_ENTRY_DRAINING_FROM_RUN) {
+        bool anyActive = false;
+        for (int i = 0; i < NUM_STREAMS; i++) {
+          if (microFsms[i].state == GREEN) {
+            microFsms[i].state = CLEARANCE_YELLOW;
+            microFsms[i].timerStart = millis();
+            anyActive = true;
+          } else if (microFsms[i].state == CLEARANCE_YELLOW || microFsms[i].state == CLEARANCE_RED) {
+            anyActive = true;
+          }
+        }
+        if (!anyActive) {
+          fallbackEntryMode = FB_ENTRY_NONE;
+          reset_fallback_scheduler();
+        }
+      } else {
+        update_fallback_scheduler();
+      }
+    }
+
+    if (resyncPending) {
+      bool allDone = true;
+      for (int i = 0; i < NUM_STREAMS; i++) {
+        if (microFsms[i].state != DISABLED_RED) {
+          allDone = false;
+          break;
+        }
+      }
+      if (allDone) {
+        resyncPending = false;
+        sysState = BOOT_CONFIG;
+      }
+    }
+
     uint8_t green = 0, yellow = 0, red = 0;
     for (int i = 0; i < NUM_STREAMS; i++)
     {
@@ -59,30 +210,34 @@ static void Task_FSM_Hardware(void *pv)
       case DISABLED_RED:
         red |= (1 << i);
         break;
+      case MANUAL_YELLOW:
+        yellow |= (1 << i);
+        break;
+      case MANUAL_OFF:
+        break;
       }
-      // timers
-      if (microFsms[i].state == CLEARANCE_YELLOW)
-      {
-        if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.y_sec * 1000UL)
+      if (sysState == RUNNING) {
+        if (microFsms[i].state == CLEARANCE_YELLOW)
         {
-          microFsms[i].state = CLEARANCE_RED;
-          microFsms[i].timerStart = millis();
+          if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.y_sec * 1000UL)
+          {
+            microFsms[i].state = CLEARANCE_RED;
+            microFsms[i].timerStart = millis();
+          }
         }
-      }
-      else if (microFsms[i].state == CLEARANCE_RED)
-      {
-        if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.r_sec * 1000UL)
+        else if (microFsms[i].state == CLEARANCE_RED)
         {
-          microFsms[i].state = DISABLED_RED;
+          if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.r_sec * 1000UL)
+          {
+            microFsms[i].state = DISABLED_RED;
+          }
         }
       }
     }
-    activeMask = green | yellow | red;
-    activeMask = 0;
     for (int i = 0; i < NUM_STREAMS; i++)
       if (microFsms[i].state != DISABLED_RED)
         activeMask |= (1 << i);
-    update_shift_registers(~red, ~yellow, ~green);
+    update_shift_registers(red, yellow, green);
 
     static unsigned long lastDbg = 0;
     if (millis() - lastDbg > 1000)
@@ -98,9 +253,19 @@ static void Task_FSM_Hardware(void *pv)
                     sysState == RUNNING ? (millis() - watchdogLastMs) : 0);
       lastDbg = millis();
     }
-    // watchdog
-    if (sysState == RUNNING && millis() - watchdogLastMs > WATCHDOG_TIMEOUT_MS)
+    if ((sysState == RUNNING || sysState == MANUAL_OVERRIDE) && millis() - watchdogLastMs > WATCHDOG_TIMEOUT_MS)
+    {
+      for (int i = 0; i < NUM_STREAMS; i++) {
+        if (microFsms[i].state == MANUAL_YELLOW) {
+          microFsms[i].state = CLEARANCE_YELLOW;
+          microFsms[i].timerStart = millis();
+        } else if (microFsms[i].state == MANUAL_OFF) {
+          microFsms[i].state = DISABLED_RED;
+        }
+      }
       sysState = FALLBACK_CYCLE;
+      fallbackEntryMode = FB_ENTRY_DRAINING_FROM_RUN;
+    }
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -120,15 +285,52 @@ void setup()
   delay(200);
   Serial.begin(115200);
   Serial.println("INIT-SALLL ESP32");
-  pinMode(TRAFFIC_DATA_PIN, OUTPUT);
-  pinMode(TRAFFIC_CLOCK_PIN, OUTPUT);
-  pinMode(TRAFFIC_LATCH_PIN, OUTPUT);
-  update_shift_registers(0xFF, 0xFF, 0xFF);
+  pinMode(PIN_LATCH, OUTPUT);
+  pinMode(PIN_OE, OUTPUT);
+  digitalWrite(PIN_OE, HIGH);
+  SPI.begin(PIN_SCK, -1, PIN_MOSI, -1);
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+  update_shift_registers(0x00, 0x00, 0x00);
+  digitalWrite(PIN_OE, LOW);
   for (int i = 0; i < NUM_STREAMS; i++)
   {
     microFsms[i].state = DISABLED_RED;
     microFsms[i].streamId = i;
   }
+
+  {
+    Preferences prefs;
+    if (prefs.begin(NVS_NS, true)) {
+      if (prefs.isKey("valid") && prefs.getBool("valid", false)) {
+        slaveConfig.y_sec = (uint8_t)prefs.getUChar("y_sec", 0);
+        slaveConfig.r_sec = (uint8_t)prefs.getUChar("r_sec", 0);
+        size_t mlen = prefs.getBytesLength("matrix");
+        if (mlen >= 8) {
+          prefs.getBytes("matrix", (uint8_t*)slaveConfig.matrix, 8);
+        } else {
+          memset((uint8_t*)slaveConfig.matrix, 0, sizeof(slaveConfig.matrix));
+        }
+        size_t flen = prefs.getBytesLength("fbd");
+        if (flen > sizeof(slaveConfig.fallbackData)) flen = sizeof(slaveConfig.fallbackData);
+        slaveConfig.fallbackLen = (uint8_t)flen;
+        if (flen > 0) {
+          prefs.getBytes("fbd", (uint8_t*)slaveConfig.fallbackData, flen);
+        }
+        hasSavedConfig = true;
+        Serial.println("[NVS] Loaded saved config");
+      } else {
+        hasSavedConfig = false;
+      }
+      prefs.end();
+    } else {
+      hasSavedConfig = false;
+    }
+  }
+
+  sysState = FALLBACK_CYCLE;
+  reset_fallback_scheduler();
+  fallbackEntryMode = FB_ENTRY_NONE;
+
   xTaskCreate(Task_UART_Coordinator, "uart", 4096, NULL, 2, NULL);
   xTaskCreate(Task_FSM_Hardware, "fsm", 4096, NULL, 1, NULL);
 }
