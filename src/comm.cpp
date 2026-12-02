@@ -16,8 +16,8 @@ static void on_esp_now_send(const uint8_t *mac_addr, esp_now_send_status_t statu
   (void)status;
 }
 
-static void on_data_recv_cb(const uint8_t *mac_addr, const uint8_t *data, int len) {
-  (void)mac_addr;
+static void on_data_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_t *data, int len) {
+  (void)esp_now_info;
   (void)data;
   (void)len;
 }

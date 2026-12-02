@@ -3,6 +3,10 @@
 #include <SPI.h>
 #include <Preferences.h>
 
+#ifndef BYPASS_CONFLICT_MATRIX
+#define BYPASS_CONFLICT_MATRIX 0
+#endif
+
 volatile SystemState sysState = FALLBACK_CYCLE;
 volatile MicroFSM microFsms[NUM_STREAMS];
 volatile SlaveConfig slaveConfig;
@@ -216,21 +220,19 @@ static void Task_FSM_Hardware(void *pv)
       case MANUAL_OFF:
         break;
       }
-      if (sysState == RUNNING) {
-        if (microFsms[i].state == CLEARANCE_YELLOW)
+      if (microFsms[i].state == CLEARANCE_YELLOW)
+      {
+        if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.y_sec * 1000UL)
         {
-          if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.y_sec * 1000UL)
-          {
-            microFsms[i].state = CLEARANCE_RED;
-            microFsms[i].timerStart = millis();
-          }
+          microFsms[i].state = CLEARANCE_RED;
+          microFsms[i].timerStart = millis();
         }
-        else if (microFsms[i].state == CLEARANCE_RED)
+      }
+      else if (microFsms[i].state == CLEARANCE_RED)
+      {
+        if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.r_sec * 1000UL)
         {
-          if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.r_sec * 1000UL)
-          {
-            microFsms[i].state = DISABLED_RED;
-          }
+          microFsms[i].state = DISABLED_RED;
         }
       }
     }
@@ -330,6 +332,10 @@ void setup()
   sysState = FALLBACK_CYCLE;
   reset_fallback_scheduler();
   fallbackEntryMode = FB_ENTRY_NONE;
+
+#if BYPASS_CONFLICT_MATRIX
+  Serial.println("[WARN] BYPASS_CONFLICT_MATRIX is ENABLED - hardware conflict interlock is bypassed!");
+#endif
 
   xTaskCreate(Task_UART_Coordinator, "uart", 4096, NULL, 2, NULL);
   xTaskCreate(Task_FSM_Hardware, "fsm", 4096, NULL, 1, NULL);

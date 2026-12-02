@@ -3,6 +3,10 @@
 #include <Preferences.h>
 #include <string.h>
 
+#ifndef BYPASS_CONFLICT_MATRIX
+#define BYPASS_CONFLICT_MATRIX 0
+#endif
+
 #define CMD_INIT 0x10
 #define CMD_SET_STREAM 0x30
 #define CMD_HEARTBEAT 0x40
@@ -38,11 +42,18 @@ void processing_command(uint8_t *data, int len) {
 
   if (sysState == BOOT_CONFIG || sysState == FALLBACK_CYCLE) {
     if (cmd == CMD_INIT) {
-      if (len < 11) return;
+      Serial.printf("[CMD_INIT] raw len=%d:", len);
+      for (int i = 0; i < len; i++) Serial.printf(" %02X", data[i]);
+      Serial.println();
+
+      if (len < 11) { Serial.println("[CMD_INIT] rejected: len < 11"); return; }
+      // data[0] == CMD (0x10); payload layout: [CMD][y_sec][r_sec][matrix[8]][fallback...]
       uint8_t new_y = data[1];
       uint8_t new_r = data[2];
       uint8_t new_matrix[8];
       for (int i = 0; i < 8; i++) new_matrix[i] = data[3 + i];
+      // Clear self-conflict bits: no stream may conflict with itself (1 << i)
+      for (int i = 0; i < 8; i++) new_matrix[i] &= ~(1 << i);
       // Note (opt B): no clamp; relies on len-11 <= MAX_SERIAL_PAYLOAD-11 <= 53 <= sizeof(fallbackData)=64 in practice; if frame limits change, clamp here.
       uint8_t new_fallbackLen = (uint8_t)(len - 11);
       uint8_t new_fallback[64];
@@ -73,6 +84,29 @@ void processing_command(uint8_t *data, int len) {
       slaveConfig.fallbackLen = new_fallbackLen;
       if (new_fallbackLen > 0) memcpy((uint8_t*)slaveConfig.fallbackData, new_fallback, new_fallbackLen);
       hasSavedConfig = true;
+
+      Serial.printf("[CMD_INIT] y_sec=%u r_sec=%u matrix:", slaveConfig.y_sec, slaveConfig.r_sec);
+      for (int i = 0; i < 8; i++) Serial.printf(" %02X", slaveConfig.matrix[i]);
+      Serial.printf(" fallbackLen=%u", slaveConfig.fallbackLen);
+      for (int i = 0; i + 1 < slaveConfig.fallbackLen; i += 2) {
+        Serial.printf(" [mask=%02X dur=%u]", slaveConfig.fallbackData[i], slaveConfig.fallbackData[i + 1]);
+      }
+      Serial.println();
+
+      // Reset all micro-FSM states and clear pending/fallback flags so stale
+      // states (e.g. latched GREEN / CLEARANCE_YELLOW) do not carry over
+      // across re-initialization.
+      for (int i = 0; i < NUM_STREAMS; i++) {
+        microFsms[i].state = DISABLED_RED;
+        microFsms[i].timerStart = 0;
+      }
+      activeMask = 0;
+      resyncPending = false;
+      fallbackEntryMode = FB_ENTRY_NONE;
+      fallbackPhaseIndex = 0;
+      fallbackPhaseEndMs = 0;
+      fallbackSubstate = FB_IDLE;
+      fallbackPhaseMask = 0;
 
       sysState = RUNNING;
       watchdogLastMs = millis();
@@ -108,13 +142,20 @@ void processing_command(uint8_t *data, int len) {
       return;
     }
     if (cmd == CMD_SET_STREAM) {
-      if (len < 3) return;
+      if (len < 3) { Serial.println("[CMD_SET_STREAM] dropped: len < 3"); return; }
       uint8_t sid = data[1];
       uint8_t tgt = data[2];
-      if (sid >= NUM_STREAMS) { send_ack(ACK_REJECTED); return; }
+      if (sid >= NUM_STREAMS) {
+        Serial.printf("[CMD_SET_STREAM] REJECTED sid=%d (>=NUM_STREAMS) tgt=%d activeMask=%02X\n", sid, tgt, activeMask);
+        send_ack(ACK_REJECTED); return; }
       if (tgt == 1) {
+#if !BYPASS_CONFLICT_MATRIX
         uint8_t conflict = activeMask & slaveConfig.matrix[sid];
-        if (conflict) { send_ack(ACK_REJECTED); return; }
+        if (conflict) {
+          Serial.printf("[CMD_SET_STREAM] REJECTED sid=%d state=%d tgt=%d activeMask=%02X matrix[%d]=%02X (conflict=%02X)\n",
+                        sid, microFsms[sid].state, tgt, activeMask, sid, slaveConfig.matrix[sid], conflict);
+          send_ack(ACK_REJECTED); return; }
+#endif
         microFsms[sid].state = GREEN;
         microFsms[sid].timerStart = millis();
         send_ack(ACK_TRANSITION);
@@ -123,7 +164,15 @@ void processing_command(uint8_t *data, int len) {
           microFsms[sid].state = CLEARANCE_YELLOW;
           microFsms[sid].timerStart = millis();
           send_ack(ACK_TRANSITION);
-        } else send_ack(ACK_REJECTED);
+        } else if (microFsms[sid].state == CLEARANCE_YELLOW ||
+                   microFsms[sid].state == CLEARANCE_RED ||
+                   microFsms[sid].state == DISABLED_RED) {
+          send_ack(ACK_TRANSITION);
+        } else {
+          Serial.printf("[CMD_SET_STREAM] REJECTED sid=%d state=%d tgt=%d activeMask=%02X matrix[%d]=%02X (not GREEN/clearable)\n",
+                        sid, microFsms[sid].state, tgt, activeMask, sid, slaveConfig.matrix[sid]);
+          send_ack(ACK_REJECTED);
+        }
       }
       return;
     }
