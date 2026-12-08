@@ -1,5 +1,6 @@
 #include "main.h"
 #include "comm.h"
+#include "motor.h"
 #include <SPI.h>
 #include <Preferences.h>
 
@@ -42,11 +43,13 @@ void update_shift_registers(uint8_t byte_merah, uint8_t byte_kuning, uint8_t byt
 
 void send_ack(uint8_t cmd)
 {
+  if (serialMutex != NULL) xSemaphoreTake(serialMutex, portMAX_DELAY);
   Serial.write(0xAB);
   Serial.write(0xCD);
   Serial.write(0xFF);
   Serial.write(0x01);
   Serial.write(cmd);
+  if (serialMutex != NULL) xSemaphoreGive(serialMutex);
 }
 
 #define WATCHDOG_TIMEOUT_MS 5000UL
@@ -233,6 +236,7 @@ static void Task_FSM_Hardware(void *pv)
         if (millis() - microFsms[i].timerStart >= (unsigned long)slaveConfig.r_sec * 1000UL)
         {
           microFsms[i].state = DISABLED_RED;
+          send_ack(ACK_CLEARED);
         }
       }
     }
@@ -278,6 +282,15 @@ static void Task_UART_Coordinator(void *pv)
   {
     if (Serial.available())
       serial_recv(on_serial_recv_cb);
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+static void Task_Motor_Ctrl(void *pv)
+{
+  for (;;)
+  {
+    motor_update();
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
@@ -333,12 +346,17 @@ void setup()
   reset_fallback_scheduler();
   fallbackEntryMode = FB_ENTRY_NONE;
 
+  serialMutex = xSemaphoreCreateMutex();
+  cmdQueue = xQueueCreate(4, sizeof(CamPacket));
+  motor_init();
+
 #if BYPASS_CONFLICT_MATRIX
   Serial.println("[WARN] BYPASS_CONFLICT_MATRIX is ENABLED - hardware conflict interlock is bypassed!");
 #endif
 
   xTaskCreate(Task_UART_Coordinator, "uart", 4096, NULL, 2, NULL);
-  xTaskCreate(Task_FSM_Hardware, "fsm", 4096, NULL, 1, NULL);
+  xTaskCreate(Task_FSM_Hardware, "fsm", 4096, NULL, 3, NULL);
+  xTaskCreate(Task_Motor_Ctrl, "motor", 4096, NULL, 1, NULL);
 }
 
 void loop() { vTaskDelay(pdMS_TO_TICKS(1000)); }

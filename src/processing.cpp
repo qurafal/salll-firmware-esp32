@@ -1,5 +1,6 @@
 #include "main.h"
 #include "comm.h"
+#include "motor.h"
 #include <Preferences.h>
 #include <string.h>
 
@@ -20,6 +21,14 @@ static const char *NVS_NS_PROC = "sigap_cfg";
 void processing_command(uint8_t *data, int len) {
   if (len < 1) return;
   uint8_t cmd = data[0];
+
+  // CAM commands: global, berlaku di state lampu apa pun
+  if (cmd == CMD_CAM_HOME) { motor_enqueue(CMD_CAM_HOME, 0); return; }
+  if (cmd == CMD_CAM_GOTO) {
+    if (len != 2) { send_ack_cam(ACK_CAM_ERROR, ERR_BAD_TARGET); }
+    else motor_enqueue(CMD_CAM_GOTO, data[1]);
+    return;
+  }
 
   // CMD_RESYNC: allowed in all states (FALLBACK_CYCLE, RUNNING, BOOT_CONFIG)
   if (cmd == CMD_RESYNC) {

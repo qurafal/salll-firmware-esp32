@@ -26,6 +26,12 @@ ULN2803 berfungsi sebagai driver/sink: output dari 74HC595 berlevel HIGH menyala
 | GPIO 23 | SPI MOSI | Data ke 74HC595 |
 | GPIO 5 | LATCH | Strobe output register |
 | GPIO 4 | OE | Output Enable (aktif saat LOW) |
+| GPIO 25 | Motor ENA | LEDC PWM 1000 Hz 8-bit |
+| GPIO 26 | Motor IN1 | Driver A |
+| GPIO 27 | Motor IN2 | Driver B |
+| GPIO 32 | Encoder A | ISR RISING |
+| GPIO 33 | Encoder B | Dibaca di ISR |
+| GPIO 14 | Limit Switch | Aktif LOW, debounce 10 ms |
 | UART RX/TX | Serial ke Master | Protokol biner custom |
 
 ### 1.3 Inisialisasi Pin & Pencegahan Flicker
@@ -51,7 +57,8 @@ Koneksi UART GPIO langsung dari Master ke ESP32 (RX/TX). Hindari pemakaian pin d
 | Task | Prioritas | Interval | Fungsi |
 |------|-----------|----------|--------|
 | `Task_UART_Coordinator` | 2 | 5 ms | Parsing frame UART dan pemrosesan perintah (`processing_command`) |
-| `Task_FSM_Hardware` | 1 | 10 ms | Menjalankan Micro-FSM per stream, agregasi output, pengemudi shift register, watchdog, fallback scheduler |
+| `Task_FSM_Hardware` | 3 | 10 ms | Menjalankan Micro-FSM per stream, agregasi output, pengemudi shift register, watchdog, fallback scheduler |
+| `Task_Motor_Ctrl` | 1 | 5 ms | FSM motor kamera 8-posisi (homing, goto, anti-backlash) |
 
 Keduanya dibuat dalam `setup()` (`src/main.cpp:319-320`). `loop()` kosong; semua kerja dilakukan di dalam task FreeRTOS.
 
@@ -68,6 +75,8 @@ Tidak ada antrean pesan eksplikis antar task. Komunikasi dilakukan melalui varia
 - `resyncPending` — flag pending transisi ke BOOT_CONFIG setelah clearance kuning
 
 Semua variabel ini dideklarasi `volatile` di `src/main.h` untuk mencegah optimasi compiler yang dapat menyebabkan race condition saat diakses lintas task.
+- `serialMutex` (FreeRTOS mutex) melindungi semua `Serial.write` (ACK lampu + ACK kamera).
+- `cmdQueue` (FreeRTOS queue, depth 4) membawa `CMD_CAM_HOME`/`CMD_CAM_GOTO` dari UART task ke motor task.
 
 ### 2.3 Perlindungan Variabel Bersama
 
@@ -221,6 +230,9 @@ Parser (`src/comm.cpp:serial_recv`) menggunakan state machine `WANT_AB → WANT_
 | `0x30` | `CMD_SET_STREAM` | `[StreamID][Target]` | Target=1 → minta GREEN; Target=0 → minta transisi ke RED. Hanya di `RUNNING`. |
 | `0x40` | `CMD_HEARTBEAT` | (kosong) | Reset watchdog 5s. Hanya di `RUNNING`. |
 | `0x50` | `CMD_RESYNC` | (kosong) | Masuk ke `BOOT_CONFIG` dengan clearance kuning untuk stream GREEN. Diterima di semua state. |
+| `0x60` | `CMD_MANUAL_SET` | `[StreamID][Color]` | Paksa warna stream (0=RED,1=YELLOW,2=GREEN,3=OFF); 0xFF=semua stream. Masuk `MANUAL_OVERRIDE`. |
+| `0x70` | `CMD_CAM_HOME` | (kosong) | Homing motor kamera (ke posisi 0). Global, diterima di semua state. |
+| `0x71` | `CMD_CAM_GOTO` | `[TargetPos 0..7]` | Pindah kamera ke posisi 0..7. Global, diterima di semua state. |
 
 ### 4.3 Format Payload `CMD_INIT (0x10)`
 
@@ -240,7 +252,12 @@ Semua ACK adalah frame 5 byte: `AB CD FF 01 <ACK_CMD>`
 |---------|------|------------|
 | `0x11` | `ACK_INIT_OK` | Konfigurasi diterima, sistem masuk `RUNNING` |
 | `0x31` | `ACK_TRANSITION` | Perintah diterima dan transisi dieksekusi |
+| `0x32` | `ACK_CLEARED` | Stream selesai CLEARANCE_RED → DISABLED_RED |
 | `0xFF` | `ACK_REJECTED` | Perintah ditolak (conflict / invalid state / invalid len) |
+
+ACK kamera (6 byte): `AB CD FF 02 <ACK_CMD> <VAL>`
+- `0x72` `ACK_CAM_DONE` — VAL = posisi akhir (0..7)
+- `0x73` `ACK_CAM_ERROR` — VAL = error code: 0x01 NOT_HOMED, 0x02 BUSY, 0x03 BAD_TARGET, 0x04 TIMEOUT, 0x05 STALL, 0x06 WRONG_WAY, 0x07 LIMIT_MISS.
 
 ### 4.5 Penyimpanan NVS & Compare-Before-Write
 
