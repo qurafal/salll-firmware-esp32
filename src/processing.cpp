@@ -22,6 +22,9 @@ void processing_command(uint8_t *data, int len) {
   if (len < 1) return;
   uint8_t cmd = data[0];
 
+  // CMD_CAM_STATUS: live encoder telemetry, bypasses cmdQueue and busy check
+  if (cmd == CMD_CAM_STATUS) { send_ack_cam_status(); return; }
+
   // CAM commands: global, berlaku di state lampu apa pun
   if (cmd == CMD_CAM_HOME) { motor_enqueue(CMD_CAM_HOME, 0); return; }
   if (cmd == CMD_CAM_GOTO) {

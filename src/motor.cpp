@@ -1,6 +1,24 @@
 #include "motor.h"
 
-volatile long encCount = 0;
+static volatile long rawQuadCount = 0;
+static volatile uint8_t prevAB = 0;
+static portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
+
+static inline long get_enc(void)
+{
+  long v;
+  portENTER_CRITICAL(&encMux);
+  v = rawQuadCount;
+  portEXIT_CRITICAL(&encMux);
+  return v / 4;
+}
+
+static inline void set_enc(long val)
+{
+  portENTER_CRITICAL(&encMux);
+  rawQuadCount = val * 4;
+  portEXIT_CRITICAL(&encMux);
+}
 
 // Shared with main.cpp (created in setup)
 QueueHandle_t cmdQueue = NULL;
@@ -50,11 +68,11 @@ static void motor_set_pwm(int pwm)
 static void motor_drive(int dir)
 {
   if (dir > 0) {
-    digitalWrite(PIN_MOTOR_IN1, HIGH);
-    digitalWrite(PIN_MOTOR_IN2, LOW);
-  } else {
     digitalWrite(PIN_MOTOR_IN1, LOW);
     digitalWrite(PIN_MOTOR_IN2, HIGH);
+  } else {
+    digitalWrite(PIN_MOTOR_IN1, HIGH);
+    digitalWrite(PIN_MOTOR_IN2, LOW);
   }
 }
 
@@ -80,7 +98,7 @@ static bool motor_powered()
 
 static void reset_stall(unsigned long now)
 {
-  lastEncForStall = encCount;
+      lastEncForStall = get_enc();
   lastMoveMs = now;
   wrongWayCount = 0;
 }
@@ -133,7 +151,7 @@ static void start_move(uint8_t tgt, unsigned long now)
 
   reset_stall(now);
 
-  int dist = legPulses - (int)encCount;
+  int dist = legPulses - (int)get_enc();
   if (dist < 0) dist = -dist;
   if (dist <= CAM_KICK_SKIP_PULSES) {
     state = M_PRIMARY;
@@ -201,7 +219,7 @@ void motor_update(void)
   case M_HOMING_BRAKE:
     motor_brake();
     if (now - phaseStart >= CAM_BRAKE_MS) {
-      encCount = 0;
+      set_enc(0);
       current_pos = 0;
       isHomed = true;
       send_ack_cam(ACK_CAM_DONE, 0);
@@ -210,14 +228,23 @@ void motor_update(void)
     }
     break;
 
-  case M_KICK:
-    if (now - phaseStart >= CAM_KICK_MS) {
+  case M_KICK: {
+    int err = legPulses - (int)get_enc();
+    bool reached = (legDir > 0 && err <= CAM_DEADBAND_PULSES) ||
+                   (legDir < 0 && err >= -CAM_DEADBAND_PULSES);
+    if (reached) {
+      brakeNext = M_SETTLING;
+      state = M_BRAKE;
+      phaseStart = now;
+      motor_brake();
+    } else if (now - phaseStart >= CAM_KICK_MS) {
       state = M_PRIMARY;
     }
     break;
+  }
 
   case M_PRIMARY: {
-    int err = legPulses - (int)encCount;
+    int err = legPulses - (int)get_enc();
     int dir = legDir;
     // Deteksi crossing target (termasuk overshoot 1 tick)
     bool reached = (dir > 0 && err <= CAM_DEADBAND_PULSES) ||
@@ -225,7 +252,7 @@ void motor_update(void)
     if (reached) {
       if (dir < 0 && target_pos == 0 && limitStable) {
         // auto-rezero di limit switch
-        encCount = 0;
+        set_enc(0);
         legPulses = 0;
         brakeNext = M_SETTLING;
         state = M_BRAKE;
@@ -254,7 +281,7 @@ void motor_update(void)
   }
 
   case M_AOV_APPROACH: {
-    int err = legPulses - (int)encCount;
+    int err = legPulses - (int)get_enc();
     // leg-2 selalu CW (dir > 0)
     bool reached = (err <= CAM_DEADBAND_PULSES);
     if (reached) {
@@ -294,12 +321,14 @@ void motor_update(void)
   case M_SETTLING:
     motor_coast();
     if (now - phaseStart >= CAM_SETTLING_MS) {
-      int err = legPulses - (int)encCount;
+      int err = legPulses - (int)get_enc();
       int absErr = err < 0 ? -err : err;
       if (absErr <= CAM_DEADBAND_PULSES) {
         state = M_DONE;
       } else if (corrections < CAM_MAX_CORRECTIONS) {
         corrections++;
+        aov = false;
+        legDir = (err > 0) ? +1 : -1;
         reset_stall(now);
         if (absErr <= CAM_KICK_SKIP_PULSES) {
           state = M_PRIMARY;
@@ -310,6 +339,7 @@ void motor_update(void)
           motor_set_pwm(CAM_KICK_PWM);
         }
       } else {
+        // corrections exhausted -> accept position and return to idle
         state = M_DONE;
       }
     }
@@ -335,7 +365,7 @@ void motor_update(void)
       fail(ERR_TIMEOUT);
       return;
     }
-    long delta = encCount - lastEncForStall;
+    long delta = get_enc() - lastEncForStall;
     if (delta != 0) {
       int s = delta > 0 ? 1 : -1;
       if (s != legDir) {
@@ -343,7 +373,7 @@ void motor_update(void)
       } else {
         wrongWayCount = 0;
       }
-      lastEncForStall = encCount;
+  lastEncForStall = get_enc();
       lastMoveMs = now;
     } else {
       if (now - lastMoveMs > CAM_STALL_TIMEOUT_MS) {
@@ -385,10 +415,49 @@ void send_ack_cam(uint8_t ack, uint8_t val)
   if (serialMutex != NULL) xSemaphoreGive(serialMutex);
 }
 
-static void IRAM_ATTR onEncA(void)
+void send_ack_cam_status(void)
 {
-  int b = digitalRead(PIN_ENC_B);
-  encCount += (b ? 1 : -1);
+  uint8_t encBuf[4];
+  long enc;
+  noInterrupts();
+  enc = get_enc();
+  interrupts();
+  encBuf[0] = (uint8_t)(enc & 0xFF);
+  encBuf[1] = (uint8_t)((enc >> 8) & 0xFF);
+  encBuf[2] = (uint8_t)((enc >> 16) & 0xFF);
+  encBuf[3] = (uint8_t)((enc >> 24) & 0xFF);
+
+  uint8_t flags = 0;
+  if (isHomed) flags |= 0x01;
+  if (limitStable) flags |= 0x02;
+
+  if (serialMutex != NULL) xSemaphoreTake(serialMutex, portMAX_DELAY);
+  Serial.write(0xAB);
+  Serial.write(0xCD);
+  Serial.write(0xFF);
+  Serial.write(0x08);
+  Serial.write(ACK_CAM_STATUS);
+  Serial.write((uint8_t)state);
+  Serial.write(current_pos);
+  Serial.write(flags);
+  Serial.write(encBuf, 4);
+  if (serialMutex != NULL) xSemaphoreGive(serialMutex);
+}
+
+static void IRAM_ATTR onEncChange(void)
+{
+  static const int8_t QEM[16] = {
+     0, -1,  1,  0,
+     1,  0,  0, -1,
+    -1,  0,  0,  1,
+     0,  1, -1,  0
+  };
+  uint8_t a = (uint8_t)digitalRead(PIN_ENC_A);
+  uint8_t b = (uint8_t)digitalRead(PIN_ENC_B);
+  uint8_t currAB = (a << 1) | b;
+  uint8_t idx = (prevAB << 2) | currAB;
+  prevAB = currAB;
+  rawQuadCount += QEM[idx];
 }
 
 void motor_init(void)
@@ -407,6 +476,8 @@ void motor_init(void)
   ledcAttachPin(PIN_MOTOR_ENA, LEDC_CH);
 #endif
 
+  prevAB = (digitalRead(PIN_ENC_A) << 1) | digitalRead(PIN_ENC_B);
   motor_coast();
-  attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), onEncA, RISING);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), onEncChange, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), onEncChange, CHANGE);
 }
