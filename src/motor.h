@@ -8,11 +8,11 @@
 #include <freertos/semphr.h>
 
 // Pin
-#define PIN_MOTOR_ENA 25   // LEDC PWM 1000Hz 8-bit
-#define PIN_MOTOR_IN1 26
-#define PIN_MOTOR_IN2 27
-#define PIN_ENC_A     32   // INPUT_PULLUP, ISR RISING
-#define PIN_ENC_B     33   // INPUT_PULLUP, dibaca di ISR
+#define PIN_MOTOR_ENA 27   // LEDC PWM 1000Hz 8-bit
+#define PIN_MOTOR_IN1 25
+#define PIN_MOTOR_IN2 26
+#define PIN_ENC_A     36   // INPUT_PULLUP, ISR RISING
+#define PIN_ENC_B     39   // INPUT_PULLUP, dibaca di ISR
 #define PIN_LIMIT_SW  14   // INPUT_PULLUP, aktif LOW, debounce 10ms
 
 // Tuning

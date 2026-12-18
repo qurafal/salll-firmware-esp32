@@ -5,10 +5,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
-#define PIN_SCK    18
-#define PIN_MOSI   23
-#define PIN_LATCH  5
-#define PIN_OE     4
+#define PIN_SCK    21
+#define PIN_MOSI   5
+#define PIN_LATCH  19
+#define PIN_OE     18
 
 #define NUM_STREAMS 8
 
