@@ -9,11 +9,11 @@
 
 // Pin
 #define PIN_MOTOR_ENA 27   // LEDC PWM 1000Hz 8-bit
-#define PIN_MOTOR_IN1 25
-#define PIN_MOTOR_IN2 26
+#define PIN_MOTOR_IN1 26
+#define PIN_MOTOR_IN2 25
 #define PIN_ENC_A     36   // INPUT_PULLUP, ISR RISING
 #define PIN_ENC_B     39   // INPUT_PULLUP, dibaca di ISR
-#define PIN_LIMIT_SW  14   // INPUT_PULLUP, aktif LOW, debounce 10ms
+#define PIN_LIMIT_SW  34   // INPUT_PULLUP, aktif LOW, debounce 10ms
 
 // Tuning
 #define CAM_MAX_PWM 145
@@ -32,8 +32,8 @@
 #define CAM_HOMING_TIMEOUT_MS 6000
 #define CAM_MAX_CORRECTIONS 1
 #define CAM_BACKLASH_PULSES 10
-#define CAM_BACKLASH_MARGIN_PULSES 46.77
-#define CAM_PULSES_PER_POS 46.77   // 360deg / 8 posisi = 45deg = 45 pulsa (1 pulsa = 1deg)
+#define CAM_BACKLASH_MARGIN_PULSES 141.77
+#define CAM_PULSES_PER_POS 141.77   // 360deg / 8 posisi = 45deg = 45 pulsa (1 pulsa = 1deg)
 #define CAM_LIMIT_DEBOUNCE_MS 10
 
 #define CAM_ENABLE_IDLE_HOLD 0      // 1 = enable auto re-centering in M_IDLE, 0 = passive hold
