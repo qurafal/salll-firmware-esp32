@@ -25,10 +25,14 @@ static const char *NVS_NS = "sigap_cfg";
 
 void update_shift_registers(uint8_t byte_merah, uint8_t byte_kuning, uint8_t byte_hijau)
 {
-  // Map LSB-first (stream 0 = bit 0) to MSB-first (C1 = bit 7, C8 = bit 0)
+  // Lamp remap: stream i drives physical lamp LAMP_MAP[i]:
+  // s0:s3 s1:s2 s2:s1 s3:s0 s4:s4 s5:s7 s6:s6 s7:s5
+  static const uint8_t LAMP_MAP[NUM_STREAMS] = {2, 1, 0, 3, 7, 6, 5,4};
+  // Map LSB-first (stream 0 = bit 0) to MSB-first (C1 = bit 7, C8 = bit 0),
+  // applying the lamp remap so stream i lights physical lamp LAMP_MAP[i].
   uint8_t red_mapped = 0, yellow_mapped = 0, green_mapped = 0;
   for (int i = 0; i < NUM_STREAMS; i++) {
-    uint8_t bit = 7 - i;
+    uint8_t bit = 7 - LAMP_MAP[i];
     if (byte_merah & (1 << i))   red_mapped   |= (1 << bit);
     if (byte_kuning & (1 << i))  yellow_mapped |= (1 << bit);
     if (byte_hijau & (1 << i))   green_mapped  |= (1 << bit);
